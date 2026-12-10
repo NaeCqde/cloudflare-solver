@@ -19,9 +19,33 @@ for `KEEP_SECONDS`.
 - No `Runtime.evaluate` and no `Page.addScriptToEvaluateOnNewDocument`: those leave marks that Cloudflare's
   JavaScript fingerprinting finds.
 - The User-Agent is never overridden; it is read from the browser (`Browser.getVersion`), so the two match.
+- Every request the challenge never needs is aborted as soon as the browser starts it (`Fetch.failRequest`,
+  `BlockedByClient`), so the challenge's own requests do not queue behind images, video, audio and fonts. Set
+  `BLOCK_RESOURCE_TYPES` to change the kinds, `BLOCK_RESOURCE_TYPES=` to keep everything.
 - The Turnstile checkbox is clicked at operating-system level with `xdotool` under Xvfb, at the place found
   through `DOM.getBoxModel` (and through the OS window offset from `Browser.getWindowBounds`). A CDP click is
   the fallback, with a human-looking path of mouse moves.
+
+## Requests it aborts
+
+The challenge only needs its document, its xhr/fetch and its scripts, and it runs behind the same connection as
+everything else. So images, video/audio and fonts are aborted the moment the browser starts them, and after
+`PAGE_SECONDS` (15) everything outside `KEEP_RESOURCE_TYPES` is aborted too — stylesheets, websockets, pings, the
+rest. `PAGE_SECONDS=0` cuts at once, a large value (`3600`) never cuts.
+
+Chrome's own background traffic is off as well (`--disable-background-networking`, component updates, sync, the
+phishing list, pings, breakpad, translate and media-router features), so nothing of the browser's competes with the
+challenge.
+
+## Keeping the clearances warm
+
+A cold challenge on a small server takes 15-60 s and the search waits for it. `warm.sh` asks the solver for every
+site behind a challenge every 20 minutes (the answer is kept 25), so a search meets a kept answer:
+
+```sh
+# /etc/cron.d/cloudflare-solver-warm
+*/20 * * * * root /w/cloudflare-solver/warm.sh >/dev/null 2>&1
+```
 
 ## Run
 
@@ -48,8 +72,13 @@ restart.
 | `HEADLESS` | `1` | `0` runs with a real window, which is what `xdotool` needs |
 | `PROXY` | empty | the proxy the browser uses, answered back in `proxy` |
 | `KEEP_SECONDS` | `1500` | how long a kept answer is answered without a new tab |
-| `MAX_WAIT_SECONDS` | `80` | how long one challenge may take before it fails with 502 |
+| `BLOCK_RESOURCE_TYPES` | `Image,Media,Font` | kinds of request aborted the moment the browser starts them |
+| `PAGE_SECONDS` | `15` | how long the page may load everything before the cut (see below) |
+| `KEEP_RESOURCE_TYPES` | `Document,XHR,Fetch,Script` | after `PAGE_SECONDS` only these are let through |
+| `MAX_WAIT_SECONDS` | `60` | how long one challenge may take before it fails with 502 (a cold one took 38-51 s on contabo) |
+| `COOLDOWN_SECONDS` | `60` | a site that just failed is answered at once for this long (the browser is one) |
 | `DEBUG_SHOT` | empty | a path prefix: save a screenshot when it clicks, and when it gives up |
+| `BLOCK_RESOURCE_TYPES` | `Image,Media,Font` | request kinds aborted at once (empty: abort nothing) |
 
 ## Limits
 

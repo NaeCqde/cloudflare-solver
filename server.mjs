@@ -23,7 +23,17 @@ const HEADLESS = (process.env.HEADLESS ?? "1") !== "0";
 const CHROME_ARGS = (process.env.CHROME_ARGS ?? "").split(/\s+/).filter(Boolean);
 const PROXY = process.env.PROXY || null;
 const KEEP_MS = Number(process.env.KEEP_SECONDS ?? 1500) * 1000;
-const MAX_WAIT_MS = Number(process.env.MAX_WAIT_SECONDS ?? 80) * 1000;
+// Requests the challenge does not need are aborted the moment the browser starts them (images, video and audio, fonts), so
+// the challenge's own requests do not queue behind them and the tab settles sooner. Empty turns the abort off.
+const BLOCK_TYPES = (process.env.BLOCK_RESOURCE_TYPES ?? "Image,Media,Font").split(",").map((t) => t.trim()).filter(Boolean);
+// Once the challenge page has had PAGE_SECONDS of its own, everything it does not need is aborted too: by then it is only
+// still loading its document, its xhr/fetch and its scripts (stylesheets, websockets, pings and the rest are noise).
+const PAGE_MS = Number(process.env.PAGE_SECONDS ?? 15) * 1000;
+const KEEP_LATE = (process.env.KEEP_RESOURCE_TYPES ?? "Document,XHR,Fetch,Script").split(",").map((t) => t.trim()).filter(Boolean);
+const MAX_WAIT_MS = Number(process.env.MAX_WAIT_SECONDS ?? 60) * 1000;
+// A site that just failed is answered at once for a while: the browser is one, and a challenge that never ends would hold
+// every other site behind it.
+const COOLDOWN_MS = Number(process.env.COOLDOWN_SECONDS ?? 60) * 1000;
 const CALL_TIMEOUT_MS = 20_000;
 const CHALLENGE_TITLE_RE = /^(Just a moment|Attention Required|Un instant|少々お待ちください|about:blank)/i;
 
@@ -38,13 +48,23 @@ class Cdp {
       for (const waiting of this.pending.values()) waiting.reject(new Error("the DevTools socket closed"));
       this.pending.clear();
     });
+    this.handlers = new Map();
     socket.addEventListener("message", (event) => {
       const message = JSON.parse(event.data);
-      const waiting = message.id && this.pending.get(message.id);
+      if (!message.id) {
+        const handler = this.handlers.get(message.method);
+        if (handler) handler(message.params ?? {}, message.sessionId);
+        return;
+      }
+      const waiting = this.pending.get(message.id);
       if (!waiting) return;
       this.pending.delete(message.id);
       message.error ? waiting.reject(new Error(message.error.message)) : waiting.resolve(message.result);
     });
+  }
+
+  on(method, handler) {
+    this.handlers.set(method, handler);
   }
 
   send(method, params = {}, sessionId) {
@@ -78,6 +98,21 @@ function startChrome() {
         "--no-default-browser-check",
         "--disable-blink-features=AutomationControlled",
         "--lang=ja",
+        // nothing of Chrome's own goes out while the challenge loads: background networking, component updates, sync,
+        // the phishing list, pings, breakpad and the translate/media-router machinery all ask the network too
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
+        "--disable-default-apps",
+        "--disable-extensions",
+        "--disable-domain-reliability",
+        "--disable-client-side-phishing-detection",
+        "--disable-breakpad",
+        "--metrics-recording-only",
+        "--no-pings",
+        "--no-service-autorun",
+        "--disable-features=Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,CalculateNativeWinOcclusion",
+        "--disable-dev-shm-usage",
         ...CHROME_ARGS,
         "about:blank",
       ],
@@ -177,6 +212,33 @@ async function cdpClick(call, x, y) {
 
 const hasXdotool = !HEADLESS && spawnSync("which", ["xdotool"]).status === 0;
 
+/**
+ * Aborts the requests the challenge does not need, as soon as the browser starts them: the heavy kinds always, and after
+ * the page has had PAGE_SECONDS everything outside KEEP_LATE. Aborted early, the challenge's own requests are not queued
+ * behind them and the tab settles sooner.
+ */
+async function cutRequests(cdp, call, sessionId, startedAt) {
+  if (!BLOCK_TYPES.length && !KEEP_LATE.length) return;
+  let late = false;
+  cdp.on("Fetch.requestPaused", (params, eventSession) => {
+    if (eventSession && eventSession !== sessionId) return;
+    const cut = BLOCK_TYPES.includes(params.resourceType) || (late && !KEEP_LATE.includes(params.resourceType));
+    const [method, args] = cut
+      ? ["Fetch.failRequest", { requestId: params.requestId, errorReason: "BlockedByClient" }]
+      : ["Fetch.continueRequest", { requestId: params.requestId }];
+    cdp.send(method, args, sessionId).catch(() => {});
+  });
+  // only the heavy kinds are paused at first: pausing the challenge page's own requests makes it slower, not faster
+  const patterns = BLOCK_TYPES.length ? BLOCK_TYPES.map((resourceType) => ({ urlPattern: "*", resourceType })) : [{ urlPattern: "*" }];
+  await call("Fetch.enable", { patterns });
+  if (KEEP_LATE.length && PAGE_MS > 0) {
+    setTimeout(() => {
+      late = true;
+      call("Fetch.enable", { patterns: [{ urlPattern: "*" }] }).catch(() => {});
+    }, Math.max(0, startedAt + PAGE_MS - Date.now())).unref();
+  }
+}
+
 /** Opens the site in a tab, waits until the challenge is over, and returns the cookies and the User-Agent. */
 async function pass(url) {
   const { cdp } = await browser();
@@ -188,6 +250,7 @@ async function pass(url) {
     await call("Page.enable");
     await call("Network.enable");
     await call("DOM.enable");
+    await cutRequests(cdp, call, sessionId, Date.now());
     await call("Page.bringToFront").catch(() => {});
 
     const { userAgent } = await cdp.send("Browser.getVersion");
@@ -205,16 +268,20 @@ async function pass(url) {
       // fall back to default Chrome top bar height
     }
 
+    // The clearance the profile already holds: a clearance that was there before the navigation says nothing about this visit.
+    const targetHost = host(url);
+    const clearanceOf = (list) => list.find((c) => c.name === "cf_clearance" && domainMatches(c.domain, targetHost))?.value ?? null;
+    const before = clearanceOf((await call("Network.getAllCookies").catch(() => ({ cookies: [] }))).cookies ?? []);
+
     await call("Page.navigate", { url });
 
-    const targetHost = host(url);
     const started = Date.now();
     let state = "loading";
     let clicks = 0;
     let lastClick = 0;
 
     while (Date.now() - started < MAX_WAIT_MS) {
-      await sleep(1500);
+      await sleep(1000);
       const { targetInfo } = await cdp.send("Target.getTargetInfo", { targetId });
       const title = targetInfo?.title ?? "";
       const currentUrl = targetInfo?.url ?? "";
@@ -224,13 +291,21 @@ async function pass(url) {
       const mine = cookies.filter((c) => domainMatches(c.domain, targetHost));
       const hasCf = mine.some((c) => c.name === "cf_clearance");
       const isChallenge = !title || CHALLENGE_TITLE_RE.test(title) || title === targetHost;
+      const clearance = clearanceOf(mine);
+      const ms = Date.now() - started;
+
+      // The clearance is the whole answer: the tab is closed the moment a new one is set, without waiting for the page to
+      // settle (an Under Attack Mode page often keeps its own scripts and checks running long after the cookie is handed out).
+      if (clearance && clearance !== before) {
+        return { cookie: mine.map((c) => `${c.name}=${c.value}`).join("; "), user_agent: agent, proxy: PROXY, passed: `cf_clearance in ${ms} ms` };
+      }
 
       if (!isChallenge && currentUrl && currentUrl !== "about:blank") {
         return {
           cookie: mine.map((c) => `${c.name}=${c.value}`).join("; "),
           user_agent: agent,
           proxy: PROXY,
-          passed: hasCf ? "cf_clearance" : "no challenge",
+          passed: `no challenge in ${ms} ms`,
         };
       }
 
@@ -267,6 +342,7 @@ async function pass(url) {
 }
 
 const kept = new Map();
+const failed = new Map();
 const running = new Map();
 let queue = Promise.resolve();
 
@@ -274,8 +350,20 @@ function solve(origin, fresh) {
   const old = kept.get(origin);
   if (!fresh && old && Date.now() - old.at < KEEP_MS) return Promise.resolve(old.answer);
   if (running.has(origin)) return running.get(origin);
+  const bad = failed.get(origin);
+  if (!fresh && bad && Date.now() - bad.at < COOLDOWN_MS) {
+    const left = Math.ceil((COOLDOWN_MS - (Date.now() - bad.at)) / 1000);
+    return Promise.reject(new Error(`it failed ${Math.round((Date.now() - bad.at) / 1000)} s ago and is left alone for ${left} s more: ${bad.message}`));
+  }
 
-  const job = queue.then(() => pass(origin)).then((answer) => (kept.set(origin, { at: Date.now(), answer }), answer));
+  const job = queue.then(() => pass(origin)).then((answer) => {
+    kept.set(origin, { at: Date.now(), answer });
+    failed.delete(origin);
+    return answer;
+  }, (error) => {
+    failed.set(origin, { at: Date.now(), message: error.message });
+    throw error;
+  });
   queue = job.catch(() => {});
   running.set(origin, job);
   job.then(() => running.delete(origin), () => running.delete(origin));
