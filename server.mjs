@@ -340,6 +340,9 @@ async function pass(url) {
       const shot = await call("Page.captureScreenshot", { format: "png" }).catch(() => null);
       if (shot) writeFileSync(process.env.DEBUG_SHOT, Buffer.from(shot.data, "base64"));
     }
+    // A site that keeps failing leaves something behind in the profile that keeps it failing (hentaiomg answered nothing for
+    // minutes until the profile was thrown away): its storage goes, so the next attempt starts clean.
+    await call("Storage.clearDataForOrigin", { origin: new URL(url).origin, storageTypes: "cookies,local_storage,indexeddb,service_workers,cache_storage" }).catch(() => {});
     throw new Error(`the challenge was not over in ${MAX_WAIT_MS / 1000} s (${state})`);
   } finally {
     cdp.send("Target.closeTarget", { targetId }).catch(() => {});
