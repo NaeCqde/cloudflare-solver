@@ -341,8 +341,12 @@ async function pass(url) {
       if (shot) writeFileSync(process.env.DEBUG_SHOT, Buffer.from(shot.data, "base64"));
     }
     // A site that keeps failing leaves something behind in the profile that keeps it failing (hentaiomg answered nothing for
-    // minutes until the profile was thrown away): its storage goes, so the next attempt starts clean.
-    await call("Storage.clearDataForOrigin", { origin: new URL(url).origin, storageTypes: "cookies,local_storage,indexeddb,service_workers,cache_storage" }).catch(() => {});
+    // minutes until the profile was thrown away): with CLEAR_ON_FAIL=1 its storage goes, so the next attempt starts clean.
+    // Off by default: it also throws away what the challenge itself stores, and a site that failed once then has to build all
+    // of it again.
+    if (process.env.CLEAR_ON_FAIL === "1") {
+      await call("Storage.clearDataForOrigin", { origin: new URL(url).origin, storageTypes: "cookies,local_storage,indexeddb,service_workers,cache_storage" }).catch(() => {});
+    }
     throw new Error(`the challenge was not over in ${MAX_WAIT_MS / 1000} s (${state})`);
   } finally {
     cdp.send("Target.closeTarget", { targetId }).catch(() => {});
