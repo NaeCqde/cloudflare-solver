@@ -23,13 +23,14 @@ const HEADLESS = (process.env.HEADLESS ?? "1") !== "0";
 const CHROME_ARGS = (process.env.CHROME_ARGS ?? "").split(/\s+/).filter(Boolean);
 const PROXY = process.env.PROXY || null;
 const KEEP_MS = Number(process.env.KEEP_SECONDS ?? 1500) * 1000;
-// Requests the challenge does not need are aborted the moment the browser starts them (images, video and audio, fonts), so
-// the challenge's own requests do not queue behind them and the tab settles sooner. Empty turns the abort off.
-const BLOCK_TYPES = (process.env.BLOCK_RESOURCE_TYPES ?? "Image,Media,Font").split(",").map((t) => t.trim()).filter(Boolean);
-// Once the challenge page has had PAGE_SECONDS of its own, everything it does not need is aborted too: by then it is only
-// still loading its document, its xhr/fetch and its scripts (stylesheets, websockets, pings and the rest are noise).
-const PAGE_MS = Number(process.env.PAGE_SECONDS ?? 15) * 1000;
-const KEEP_LATE = (process.env.KEEP_RESOURCE_TYPES ?? "Document,XHR,Fetch,Script").split(",").map((t) => t.trim()).filter(Boolean);
+// Requests the challenge does not need are aborted the moment the browser starts them, so the challenge's own requests do not
+// queue behind them and the tab settles sooner. Only kinds that nothing the challenge runs can want: an image, a video, a
+// font, a ping. (This CDP knows no `Prefetch`/`Manifest`/`TextTrack` filter: it answers `Unknown resource type`.) Every kind that a Turnstile widget touches stays (aborting those makes the challenge fail: with
+// stylesheets, websockets and `Other` cut after 15 s, hentaiomg never got its clearance). Empty turns the abort off.
+const BLOCK_TYPES = (process.env.BLOCK_RESOURCE_TYPES ?? "Image,Media,Font,Ping,CSPViolationReport")
+  .split(",")
+  .map((t) => t.trim())
+  .filter(Boolean);
 const MAX_WAIT_MS = Number(process.env.MAX_WAIT_SECONDS ?? 60) * 1000;
 // A site that just failed is answered at once for a while: the browser is one, and a challenge that never ends would hold
 // every other site behind it.
@@ -213,30 +214,26 @@ async function cdpClick(call, x, y) {
 const hasXdotool = !HEADLESS && spawnSync("which", ["xdotool"]).status === 0;
 
 /**
- * Aborts the requests the challenge does not need, as soon as the browser starts them: the heavy kinds always, and after
- * the page has had PAGE_SECONDS everything outside KEEP_LATE. Aborted early, the challenge's own requests are not queued
- * behind them and the tab settles sooner.
+ * Aborts the requests the challenge does not need, as soon as the browser starts them. Aborted early, the challenge's own
+ * requests are not queued behind them and the tab settles sooner. Nothing else is cut: the challenge keeps everything it may
+ * still want.
  */
-async function cutRequests(cdp, call, sessionId, startedAt) {
-  if (!BLOCK_TYPES.length && !KEEP_LATE.length) return;
-  let late = false;
+async function cutRequests(cdp, call, sessionId) {
+  if (!BLOCK_TYPES.length) return;
+  // the page's own images are the bulk of the bytes, but the Turnstile widget draws its checkbox out of images inside its own
+  // (cross-origin) frame: those stay, or the challenge never completes (hentaiomg answered nothing with every image cut)
+  const { frameTree } = await call("Page.getFrameTree").catch(() => ({ frameTree: null }));
+  const mainFrame = frameTree?.frame?.id ?? null;
   cdp.on("Fetch.requestPaused", (params, eventSession) => {
     if (eventSession && eventSession !== sessionId) return;
-    const cut = BLOCK_TYPES.includes(params.resourceType) || (late && !KEEP_LATE.includes(params.resourceType));
+    const inMainFrame = !mainFrame || !params.frameId || params.frameId === mainFrame;
+    const cut = BLOCK_TYPES.includes(params.resourceType) && (params.resourceType !== "Image" || inMainFrame);
     const [method, args] = cut
       ? ["Fetch.failRequest", { requestId: params.requestId, errorReason: "BlockedByClient" }]
       : ["Fetch.continueRequest", { requestId: params.requestId }];
     cdp.send(method, args, sessionId).catch(() => {});
   });
-  // only the heavy kinds are paused at first: pausing the challenge page's own requests makes it slower, not faster
-  const patterns = BLOCK_TYPES.length ? BLOCK_TYPES.map((resourceType) => ({ urlPattern: "*", resourceType })) : [{ urlPattern: "*" }];
-  await call("Fetch.enable", { patterns });
-  if (KEEP_LATE.length && PAGE_MS > 0) {
-    setTimeout(() => {
-      late = true;
-      call("Fetch.enable", { patterns: [{ urlPattern: "*" }] }).catch(() => {});
-    }, Math.max(0, startedAt + PAGE_MS - Date.now())).unref();
-  }
+  await call("Fetch.enable", { patterns: BLOCK_TYPES.map((resourceType) => ({ urlPattern: "*", resourceType })) });
 }
 
 /** Opens the site in a tab, waits until the challenge is over, and returns the cookies and the User-Agent. */
@@ -250,7 +247,7 @@ async function pass(url) {
     await call("Page.enable");
     await call("Network.enable");
     await call("DOM.enable");
-    await cutRequests(cdp, call, sessionId, Date.now());
+    await cutRequests(cdp, call, sessionId);
     await call("Page.bringToFront").catch(() => {});
 
     const { userAgent } = await cdp.send("Browser.getVersion");
