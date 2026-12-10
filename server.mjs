@@ -35,6 +35,9 @@ const MAX_WAIT_MS = Number(process.env.MAX_WAIT_SECONDS ?? 60) * 1000;
 // A site that just failed is answered at once for a while: the browser is one, and a challenge that never ends would hold
 // every other site behind it.
 const COOLDOWN_MS = Number(process.env.COOLDOWN_SECONDS ?? 60) * 1000;
+// A profile that has failed a site `RESET_AFTER` times in a row holds something that stops that site passing (measured
+// 2026-12-10: hentaiomg stopped passing for 85 s at a time until the profile was thrown away, then passed in 52 s).
+const RESET_AFTER = Number(process.env.RESET_AFTER ?? 2);
 const CALL_TIMEOUT_MS = 20_000;
 // How many tabs may pass a challenge at once. One browser holds them all, so the waits overlap but the clicking does not (the
 // Turnstile click happens in the one window, which is brought to the tab first).
@@ -355,6 +358,8 @@ async function pass(url) {
 
 const kept = new Map();
 const failed = new Map();
+// Consecutive failures per origin; a success empties it.
+const strikes = new Map();
 const running = new Map();
 // One browser, `CONCURRENCY` tabs at a time: a slot is taken before a tab is opened and given back when it closes.
 let slots = CONCURRENCY;
@@ -388,14 +393,49 @@ function solve(origin, fresh) {
     .then((answer) => {
       kept.set(origin, { at: Date.now(), answer });
       failed.delete(origin);
+      strikes.delete(origin);
       return answer;
     }, (error) => {
       failed.set(origin, { at: Date.now(), message: error.message });
+      const count = (strikes.get(origin) ?? 0) + 1;
+      strikes.set(origin, count);
+      if (count >= RESET_AFTER) rebuildProfile(`${origin} failed ${count} times in a row`).catch(() => {});
       throw error;
     });
   running.set(origin, job);
   job.then(() => running.delete(origin), () => running.delete(origin));
   return job;
+}
+
+// Takes every slot (so no tab is open), throws the profile away and gives the slots back. The next request starts a
+// browser with an empty profile; the clearances are gone, so `kept` is too.
+let rebuilding = null;
+function rebuildProfile(reason) {
+  if (rebuilding) return rebuilding;
+  rebuilding = (async () => {
+    console.error(`[profile] rebuilding: ${reason}`);
+    const taken = [];
+    for (let i = 0; i < CONCURRENCY; i++) taken.push(await takeSlot());
+    try {
+      const gone = browserPromise;
+      browserPromise = null;
+      const started = gone ? await gone.catch(() => null) : null;
+      if (started) {
+        started.proc.kill("SIGKILL");
+        await sleep(500);
+      }
+      rmSync(PROFILE, { recursive: true, force: true });
+      kept.clear();
+      failed.clear();
+      strikes.clear();
+      console.error("[profile] the profile is gone; the next request starts a new browser");
+    } finally {
+      for (let i = 0; i < CONCURRENCY; i++) giveSlot();
+    }
+  })().finally(() => {
+    rebuilding = null;
+  });
+  return rebuilding;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -407,6 +447,16 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === "/health") return send(200, { ok: true });
   if (TOKEN && req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: "unauthorized" });
+
+  // Throwing the profile away: the next request starts a browser with an empty one.
+  if (url.pathname === "/reset" && req.method === "POST") {
+    try {
+      await rebuildProfile("asked on /reset");
+      return send(200, { ok: true });
+    } catch (error) {
+      return send(500, { error: error.message });
+    }
+  }
 
   const target = url.searchParams.get("url");
   let origin;

@@ -8,6 +8,7 @@ that got through. A plain HTTP client can then read the site with them.
 GET /?url=https://example.com        ->  {"cookie":"cf_clearance=...; ...","user_agent":"Mozilla/5.0 ...","proxy":null}
 GET /?url=https://example.com&fresh=1  the same, without the kept answer
 GET /health                          ->  {"ok":true}
+POST /reset                          ->  {"ok":true}, after throwing the profile away
 ```
 
 The cookie is tied to the address and the User-Agent it was made with, so the answer carries both (and the
@@ -78,7 +79,17 @@ restart.
 | `MAX_WAIT_SECONDS` | `60` | how long one challenge may take before it fails with 502 (a cold one took 38-51 s on contabo) |
 | `COOLDOWN_SECONDS` | `60` | a site that just failed is answered at once for this long (the browser is one) |
 | `DEBUG_SHOT` | empty | a path prefix: save a screenshot when it clicks, and when it gives up |
+| `RESET_AFTER` | `2` | a site that fails this many times in a row throws the profile away (see below) |
 | `BLOCK_RESOURCE_TYPES` | `Image,Media,Font` | request kinds aborted at once (empty: abort nothing) |
+
+## A profile that stops passing
+
+A profile that has failed a site twice in a row holds something that keeps that site from passing: measured on
+2026-12-10, hentaiomg stopped passing for 85 s at a time while the page stayed on "Just a moment...", and the same
+site passed in 52 s once the profile was thrown away. So `RESET_AFTER` (default 2) consecutive failures of one
+site rebuild the profile: the browser is closed, `PROFILE` is deleted, the kept answers are dropped, and the next
+request starts a browser with an empty profile. `POST /reset` does the same on demand. While the profile is being
+rebuilt, requests wait (a rebuild takes milliseconds plus the browser start).
 
 ## Limits
 
