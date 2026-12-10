@@ -1,0 +1,13 @@
+services:
+  cloudflare-solver:
+    build: .
+    container_name: cloudflare-solver
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8140:8140"
+    volumes:
+      - solver-profile:/data
+    shm_size: "1gb"
+
+volumes:
+  solver-profile:
