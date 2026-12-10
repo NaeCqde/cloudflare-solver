@@ -36,6 +36,9 @@ const MAX_WAIT_MS = Number(process.env.MAX_WAIT_SECONDS ?? 60) * 1000;
 // every other site behind it.
 const COOLDOWN_MS = Number(process.env.COOLDOWN_SECONDS ?? 60) * 1000;
 const CALL_TIMEOUT_MS = 20_000;
+// How many tabs may pass a challenge at once. One browser holds them all, so the waits overlap but the clicking does not (the
+// Turnstile click happens in the one window, which is brought to the tab first).
+const CONCURRENCY = Math.max(1, Number(process.env.CONCURRENCY ?? 1));
 const CHALLENGE_TITLE_RE = /^(Just a moment|Attention Required|Un instant|少々お待ちください|about:blank)/i;
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -317,6 +320,9 @@ async function pass(url) {
           clicks++;
           lastClick = Date.now();
           if (hasXdotool) {
+            // the window is one: the tab has to be in front for the click to land on it
+            await cdp.send("Target.activateTarget", { targetId }).catch(() => {});
+            await sleep(250);
             await osClick(cx, cy + topOffset);
           } else {
             await cdpClick(call, cx, cy);
@@ -343,7 +349,21 @@ async function pass(url) {
 const kept = new Map();
 const failed = new Map();
 const running = new Map();
-let queue = Promise.resolve();
+// One browser, `CONCURRENCY` tabs at a time: a slot is taken before a tab is opened and given back when it closes.
+let slots = CONCURRENCY;
+const waiting = [];
+function takeSlot() {
+  if (slots > 0) {
+    slots--;
+    return Promise.resolve();
+  }
+  return new Promise((done) => waiting.push(done));
+}
+function giveSlot() {
+  const next = waiting.shift();
+  if (next) next();
+  else slots++;
+}
 
 function solve(origin, fresh) {
   const old = kept.get(origin);
@@ -355,15 +375,17 @@ function solve(origin, fresh) {
     return Promise.reject(new Error(`it failed ${Math.round((Date.now() - bad.at) / 1000)} s ago and is left alone for ${left} s more: ${bad.message}`));
   }
 
-  const job = queue.then(() => pass(origin)).then((answer) => {
-    kept.set(origin, { at: Date.now(), answer });
-    failed.delete(origin);
-    return answer;
-  }, (error) => {
-    failed.set(origin, { at: Date.now(), message: error.message });
-    throw error;
-  });
-  queue = job.catch(() => {});
+  const job = takeSlot()
+    .then(() => pass(origin))
+    .finally(giveSlot)
+    .then((answer) => {
+      kept.set(origin, { at: Date.now(), answer });
+      failed.delete(origin);
+      return answer;
+    }, (error) => {
+      failed.set(origin, { at: Date.now(), message: error.message });
+      throw error;
+    });
   running.set(origin, job);
   job.then(() => running.delete(origin), () => running.delete(origin));
   return job;
