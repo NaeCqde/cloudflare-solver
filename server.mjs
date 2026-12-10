@@ -273,7 +273,9 @@ async function pass(url) {
     const clearanceOf = (list) => list.find((c) => c.name === "cf_clearance" && domainMatches(c.domain, targetHost))?.value ?? null;
     const before = clearanceOf((await call("Network.getAllCookies").catch(() => ({ cookies: [] }))).cookies ?? []);
 
-    await call("Page.navigate", { url });
+    // A slow site takes longer than the call timeout to answer the navigation, and the navigation itself carries on; the loop
+    // below is what decides, so a late answer is not a failure.
+    await call("Page.navigate", { url }).catch((error) => console.log(`${host(url)}: ${error.message}, still watching`));
 
     const started = Date.now();
     let state = "loading";
