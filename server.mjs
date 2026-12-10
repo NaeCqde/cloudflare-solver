@@ -5,14 +5,18 @@
 //   GET /?url=https://example.com   ->  {"cookie":"cf_clearance=...; ...","user_agent":"Mozilla/5.0 ...","proxy":null}
 //   GET /health                     ->  {"ok":true}
 //
-// Avoids CDP JS-runtime leaks (no Runtime.evaluate, no Page.addScriptToEvaluateOnNewDocument stealth overrides,
-// no User-Agent override mismatch) and clicks Turnstile via OS-level X11 events (xdotool) located through DOM.getBoxModel.
+// The browser is driven with Playwright, but nothing that leaves a mark is used: no `page.evaluate`, no `addInitScript`,
+// no User-Agent / viewport override (the agent is read back from the browser), and Turnstile is clicked at operating-system
+// level (xdotool) at the place found through `DOM.getBoxModel` and the OS window offset. Playwright's own
+// `--enable-automation` is taken out (it is what makes `navigator.webdriver` true) and the raw CDP sessions it gives are
+// used for the rest: the request cut, the tab title, the cookies and the window bounds.
 
-import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
+import { spawnSync } from "node:child_process";
 import { rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
 
 const HOST = process.env.HOST ?? "127.0.0.1";
 const PORT = Number(process.env.PORT ?? 8140);
@@ -25,8 +29,8 @@ const PROXY = process.env.PROXY || null;
 const KEEP_MS = Number(process.env.KEEP_SECONDS ?? 1500) * 1000;
 // Requests the challenge does not need are aborted the moment the browser starts them, so the challenge's own requests do not
 // queue behind them and the tab settles sooner. Only kinds that nothing the challenge runs can want: an image, a video, a
-// font, a ping. (This CDP knows no `Prefetch`/`Manifest`/`TextTrack` filter: it answers `Unknown resource type`.) Every kind that a Turnstile widget touches stays (aborting those makes the challenge fail: with
-// stylesheets, websockets and `Other` cut after 15 s, hentaiomg never got its clearance). Empty turns the abort off.
+// font, a ping. Every kind that a Turnstile widget touches stays (aborting those makes the challenge fail: with stylesheets,
+// websockets and `Other` cut after 15 s, hentaiomg never got its clearance). Empty turns the abort off.
 const BLOCK_TYPES = (process.env.BLOCK_RESOURCE_TYPES ?? "Image,Media,Font,Ping,CSPViolationReport")
   .split(",")
   .map((t) => t.trim())
@@ -35,10 +39,9 @@ const MAX_WAIT_MS = Number(process.env.MAX_WAIT_SECONDS ?? 60) * 1000;
 // A site that just failed is answered at once for a while: the browser is one, and a challenge that never ends would hold
 // every other site behind it.
 const COOLDOWN_MS = Number(process.env.COOLDOWN_SECONDS ?? 60) * 1000;
-// A profile that has failed a site `RESET_AFTER` times in a row holds something that stops that site passing (measured
-// 2026-12-10: hentaiomg stopped passing for 85 s at a time until the profile was thrown away, then passed in 52 s).
+// A profile that has failed a site `RESET_AFTER` times in a row is thrown away as a safety net (see README: the reason a
+// used profile stopped passing was the click, not the profile, but a profile can also be broken in ways not yet seen).
 const RESET_AFTER = Number(process.env.RESET_AFTER ?? 2);
-const CALL_TIMEOUT_MS = 20_000;
 // How many tabs may pass a challenge at once. One browser holds them all, so the waits overlap but the clicking does not (the
 // Turnstile click happens in the one window, which is brought to the tab first).
 const CONCURRENCY = Math.max(1, Number(process.env.CONCURRENCY ?? 1));
@@ -46,112 +49,65 @@ const CHALLENGE_TITLE_RE = /^(Just a moment|Attention Required|Un instant|少々
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-class Cdp {
-  constructor(socket) {
-    this.socket = socket;
-    this.last = 0;
-    this.pending = new Map();
-    socket.addEventListener("close", () => {
-      for (const waiting of this.pending.values()) waiting.reject(new Error("the DevTools socket closed"));
-      this.pending.clear();
-    });
-    this.handlers = new Map();
-    socket.addEventListener("message", (event) => {
-      const message = JSON.parse(event.data);
-      if (!message.id) {
-        const handler = this.handlers.get(message.method);
-        if (handler) handler(message.params ?? {}, message.sessionId);
-        return;
-      }
-      const waiting = this.pending.get(message.id);
-      if (!waiting) return;
-      this.pending.delete(message.id);
-      message.error ? waiting.reject(new Error(message.error.message)) : waiting.resolve(message.result);
-    });
-  }
+// The launch options. `viewport: null` keeps the window's own size (a viewport would show up as an emulation override), and
+// no `userAgent`, `locale` or `timezoneId` is passed: the browser answers with what it is.
+const LAUNCH = {
+  executablePath: CHROME,
+  headless: HEADLESS,
+  ignoreDefaultArgs: ["--enable-automation"],
+  viewport: null,
+  args: [
+    ...(HEADLESS ? [] : ["--window-position=0,0"]),
+    "--window-size=1280,900",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-blink-features=AutomationControlled",
+    "--lang=ja",
+    // nothing of Chrome's own goes out while the challenge loads: background networking, component updates, sync,
+    // the phishing list, pings, breakpad and the translate/media-router machinery all ask the network too
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--disable-extensions",
+    "--disable-domain-reliability",
+    "--disable-client-side-phishing-detection",
+    "--disable-breakpad",
+    "--metrics-recording-only",
+    "--no-pings",
+    "--no-service-autorun",
+    "--disable-features=Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,CalculateNativeWinOcclusion",
+    "--disable-dev-shm-usage",
+    ...CHROME_ARGS,
+  ],
+};
 
-  on(method, handler) {
-    this.handlers.set(method, handler);
-  }
-
-  send(method, params = {}, sessionId) {
-    const id = ++this.last;
-    return new Promise((resolveCall, rejectCall) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        rejectCall(new Error(`${method} was not answered`));
-      }, CALL_TIMEOUT_MS);
-      this.pending.set(id, {
-        resolve: (v) => (clearTimeout(timer), resolveCall(v)),
-        reject: (e) => (clearTimeout(timer), rejectCall(e)),
-      });
-      this.socket.send(JSON.stringify({ id, method, params, sessionId }));
-    });
-  }
-}
-
-function startChrome() {
+/** A browser over `PROFILE`, with the User-Agent it reports. One per process; the profile outlives it. */
+async function startBrowser() {
   spawnSync("pkill", ["-9", "-f", "--", `--user-data-dir=${PROFILE}`]);
   for (const name of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) rmSync(`${PROFILE}/${name}`, { force: true });
-  return new Promise((resolveStart, reject) => {
-    const proc = spawn(
-      CHROME,
-      [
-        ...(HEADLESS ? ["--headless=new"] : ["--window-position=0,0"]),
-        "--window-size=1280,900",
-        "--remote-debugging-port=0",
-        `--user-data-dir=${PROFILE}`,
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-blink-features=AutomationControlled",
-        "--lang=ja",
-        // nothing of Chrome's own goes out while the challenge loads: background networking, component updates, sync,
-        // the phishing list, pings, breakpad and the translate/media-router machinery all ask the network too
-        "--disable-background-networking",
-        "--disable-component-update",
-        "--disable-sync",
-        "--disable-default-apps",
-        "--disable-extensions",
-        "--disable-domain-reliability",
-        "--disable-client-side-phishing-detection",
-        "--disable-breakpad",
-        "--metrics-recording-only",
-        "--no-pings",
-        "--no-service-autorun",
-        "--disable-features=Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,CalculateNativeWinOcclusion",
-        "--disable-dev-shm-usage",
-        ...CHROME_ARGS,
-        "about:blank",
-      ],
-      { stdio: ["ignore", "ignore", "pipe"] },
-    );
-    let seen = "";
-    const timer = setTimeout(() => reject(new Error("Chrome did not start")), 20_000);
-    proc.stderr.on("data", (chunk) => {
-      seen += chunk;
-      const found = seen.match(/DevTools listening on (ws:\/\/\S+)/);
-      if (found) (clearTimeout(timer), resolveStart({ proc, url: found[1] }));
-    });
-    proc.on("error", reject);
-    proc.on("exit", (code) => reject(new Error(`Chrome exited with ${code}`)));
-  });
+  const context = await chromium.launchPersistentContext(PROFILE, LAUNCH);
+  const browser = context.browser();
+  // the agent is what the browser says it is: never set, only read back
+  const { userAgent } = await browser.newBrowserCDPSession().then((cdp) => cdp.send("Browser.getVersion"));
+  return { context, browser, agent: userAgent.replace("HeadlessChrome", "Chrome") };
 }
 
 let browserPromise = null;
 function browser() {
   if (browserPromise) return browserPromise;
   const promise = (async () => {
-    const { proc, url } = await startChrome();
-    const socket = new WebSocket(url);
-    await new Promise((done, fail) => (socket.addEventListener("open", done), socket.addEventListener("error", fail)));
-    const cdp = new Cdp(socket);
-    const gone = () => { if (browserPromise === promise) browserPromise = null; };
-    proc.on("exit", gone);
-    socket.addEventListener("close", gone);
-    return { proc, cdp };
+    const started = await startBrowser();
+    const gone = () => {
+      if (browserPromise === promise) browserPromise = null;
+    };
+    started.context.on("close", gone);
+    return started;
   })();
   browserPromise = promise;
-  promise.catch(() => { if (browserPromise === promise) browserPromise = null; });
+  promise.catch(() => {
+    if (browserPromise === promise) browserPromise = null;
+  });
   return promise;
 }
 
@@ -224,45 +180,40 @@ const hasXdotool = !HEADLESS && spawnSync("which", ["xdotool"]).status === 0;
  * requests are not queued behind them and the tab settles sooner. Nothing else is cut: the challenge keeps everything it may
  * still want.
  */
-async function cutRequests(cdp, call, sessionId) {
+async function cutRequests(call, cdp) {
   if (!BLOCK_TYPES.length) return;
   // the page's own images are the bulk of the bytes, but the Turnstile widget draws its checkbox out of images inside its own
   // (cross-origin) frame: those stay, or the challenge never completes (hentaiomg answered nothing with every image cut)
   const { frameTree } = await call("Page.getFrameTree").catch(() => ({ frameTree: null }));
   const mainFrame = frameTree?.frame?.id ?? null;
-  cdp.on("Fetch.requestPaused", (params, eventSession) => {
-    if (eventSession && eventSession !== sessionId) return;
+  cdp.on("Fetch.requestPaused", (params) => {
     const inMainFrame = !mainFrame || !params.frameId || params.frameId === mainFrame;
     const cut = BLOCK_TYPES.includes(params.resourceType) && (params.resourceType !== "Image" || inMainFrame);
     const [method, args] = cut
       ? ["Fetch.failRequest", { requestId: params.requestId, errorReason: "BlockedByClient" }]
       : ["Fetch.continueRequest", { requestId: params.requestId }];
-    cdp.send(method, args, sessionId).catch(() => {});
+    call(method, args).catch(() => {});
   });
   await call("Fetch.enable", { patterns: BLOCK_TYPES.map((resourceType) => ({ urlPattern: "*", resourceType })) });
 }
 
 /** Opens the site in a tab, waits until the challenge is over, and returns the cookies and the User-Agent. */
 async function pass(url) {
-  const { cdp } = await browser();
-  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
-  const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
-  const call = (method, params) => cdp.send(method, params, sessionId);
-
+  const { context, agent } = await browser();
+  const tab = await context.newPage();
+  const cdp = await context.newCDPSession(tab);
+  const call = (method, params) => cdp.send(method, params);
   try {
     await call("Page.enable");
     await call("Network.enable");
     await call("DOM.enable");
-    await cutRequests(cdp, call, sessionId);
-    await call("Page.bringToFront").catch(() => {});
-
-    const { userAgent } = await cdp.send("Browser.getVersion");
-    const agent = userAgent.replace("HeadlessChrome", "Chrome");
+    await cutRequests(call, cdp);
+    await tab.bringToFront().catch(() => {});
 
     let topOffset = 88;
     try {
-      const { windowId } = await cdp.send("Browser.getWindowForTarget", { targetId });
-      const { bounds } = await cdp.send("Browser.getWindowBounds", { windowId });
+      const { windowId } = await call("Browser.getWindowForTarget");
+      const { bounds } = await call("Browser.getWindowBounds", { windowId });
       const metrics = await call("Page.getLayoutMetrics");
       if (bounds?.height && metrics?.cssLayoutViewport?.clientHeight) {
         topOffset = bounds.height - metrics.cssLayoutViewport.clientHeight;
@@ -278,16 +229,16 @@ async function pass(url) {
 
     // A slow site takes longer than the call timeout to answer the navigation, and the navigation itself carries on; the loop
     // below is what decides, so a late answer is not a failure.
-    await call("Page.navigate", { url }).catch((error) => console.log(`${host(url)}: ${error.message}, still watching`));
+    await tab.goto(url, { waitUntil: "commit", timeout: 0 }).catch((error) => console.log(`${host(url)}: ${error.message}, still watching`));
 
-    const started = Date.now();
+    const startedAt = Date.now();
     let state = "loading";
     let clicks = 0;
     let lastClick = 0;
 
-    while (Date.now() - started < MAX_WAIT_MS) {
+    while (Date.now() - startedAt < MAX_WAIT_MS) {
       await sleep(1000);
-      const { targetInfo } = await cdp.send("Target.getTargetInfo", { targetId });
+      const { targetInfo } = await call("Target.getTargetInfo").catch(() => ({ targetInfo: null }));
       const title = targetInfo?.title ?? "";
       const currentUrl = targetInfo?.url ?? "";
       state = `${title} ${currentUrl}`.trim() || "no page";
@@ -297,7 +248,7 @@ async function pass(url) {
       const hasCf = mine.some((c) => c.name === "cf_clearance");
       const isChallenge = !title || CHALLENGE_TITLE_RE.test(title) || title === targetHost;
       const clearance = clearanceOf(mine);
-      const ms = Date.now() - started;
+      const ms = Date.now() - startedAt;
 
       // The clearance is the whole answer: the tab is closed the moment a new one is set, without waiting for the page to
       // settle (an Under Attack Mode page often keeps its own scripts and checks running long after the cookie is handed out).
@@ -314,17 +265,21 @@ async function pass(url) {
         };
       }
 
-      const elapsed = Date.now() - started;
-      if (!hasCf && elapsed > 4000 && clicks < 4 && Date.now() - lastClick > 15_000) {
+      // The click is decided by the page, not by a cookie: a clearance the profile holds for this host may be one Cloudflare
+      // no longer accepts — it still serves the challenge — and a `!hasCf` gate then never clicked, so the tab sat on an
+      // unchecked "Verify you are human" until MAX_WAIT (measured 2026-12-11: hentaiomg never got past 85 s with an old
+      // profile, and passed in 25 s with the same profile once the stale clearance was gone).
+      const elapsed = Date.now() - startedAt;
+      if (elapsed > 4000 && clicks < 4 && Date.now() - lastClick > 15_000) {
         const box = await locateTurnstile(call);
-        if (box || elapsed > 8000) {
+        if (box || (!hasCf && elapsed > 8000)) {
           const cx = (box ? box.x : 215) + Math.round(Math.random() * 6 - 3);
           const cy = (box ? box.y : 337) + Math.round(Math.random() * 6 - 3);
           clicks++;
           lastClick = Date.now();
           if (hasXdotool) {
             // the window is one: the tab has to be in front for the click to land on it
-            await cdp.send("Target.activateTarget", { targetId }).catch(() => {});
+            await tab.bringToFront().catch(() => {});
             await sleep(250);
             await osClick(cx, cy + topOffset);
           } else {
@@ -343,16 +298,10 @@ async function pass(url) {
       const shot = await call("Page.captureScreenshot", { format: "png" }).catch(() => null);
       if (shot) writeFileSync(process.env.DEBUG_SHOT, Buffer.from(shot.data, "base64"));
     }
-    // A site that keeps failing leaves something behind in the profile that keeps it failing (hentaiomg answered nothing for
-    // minutes until the profile was thrown away): with CLEAR_ON_FAIL=1 its storage goes, so the next attempt starts clean.
-    // Off by default: it also throws away what the challenge itself stores, and a site that failed once then has to build all
-    // of it again.
-    if (process.env.CLEAR_ON_FAIL === "1") {
-      await call("Storage.clearDataForOrigin", { origin: new URL(url).origin, storageTypes: "cookies,local_storage,indexeddb,service_workers,cache_storage" }).catch(() => {});
-    }
     throw new Error(`the challenge was not over in ${MAX_WAIT_MS / 1000} s (${state})`);
   } finally {
-    cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+    cdp.detach().catch(() => {});
+    tab.close().catch(() => {});
   }
 }
 
@@ -421,7 +370,7 @@ function rebuildProfile(reason) {
       browserPromise = null;
       const started = gone ? await gone.catch(() => null) : null;
       if (started) {
-        started.proc.kill("SIGKILL");
+        await started.context.close().catch(() => {});
         await sleep(500);
       }
       rmSync(PROFILE, { recursive: true, force: true });

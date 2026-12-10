@@ -26,6 +26,9 @@ ENV TZ=Asia/Tokyo \
     PROFILE=/data/profile
 
 WORKDIR /app
+# playwright-core drives the browser; it never downloads one (CHROME is the image's own)
+COPY package.json ./
+RUN npm install --omit=dev --no-audit --no-fund && rm -rf /root/.npm
 COPY server.mjs .
 USER node
 VOLUME /data
