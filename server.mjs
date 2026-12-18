@@ -26,6 +26,8 @@ const PROFILE = resolve(process.env.PROFILE ?? fileURLToPath(new URL("./profile"
 const HEADLESS = (process.env.HEADLESS ?? "1") !== "0";
 const CHROME_ARGS = (process.env.CHROME_ARGS ?? "").split(/\s+/).filter(Boolean);
 const PROXY = process.env.PROXY || null;
+// the proxy this browser was started with; a request may name another one (?proxy=), which restarts it
+let currentProxy = PROXY;
 const KEEP_MS = Number(process.env.KEEP_SECONDS ?? 1500) * 1000;
 // Requests the challenge does not need are aborted the moment the browser starts them, so the challenge's own requests do not
 // queue behind them and the tab settles sooner. Only kinds that nothing the challenge runs can want: an image, a video, a
@@ -86,7 +88,8 @@ const LAUNCH = {
 async function startBrowser() {
   spawnSync("pkill", ["-9", "-f", "--", `--user-data-dir=${PROFILE}`]);
   for (const name of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) rmSync(`${PROFILE}/${name}`, { force: true });
-  const context = await chromium.launchPersistentContext(PROFILE, LAUNCH);
+  const args = currentProxy ? [...LAUNCH.args, `--proxy-server=${currentProxy}`] : LAUNCH.args;
+  const context = await chromium.launchPersistentContext(PROFILE, { ...LAUNCH, args });
   const browser = context.browser();
   // the agent is what the browser says it is: never set, only read back
   const { userAgent } = await browser.newBrowserCDPSession().then((cdp) => cdp.send("Browser.getVersion"));
@@ -198,7 +201,7 @@ async function cutRequests(call, cdp) {
 }
 
 /** Opens the site in a tab, waits until the challenge is over, and returns the cookies and the User-Agent. */
-async function pass(url) {
+async function pass(url, wantHtml = false) {
   const { context, agent } = await browser();
   const tab = await context.newPage();
   const cdp = await context.newCDPSession(tab);
@@ -253,15 +256,18 @@ async function pass(url) {
       // The clearance is the whole answer: the tab is closed the moment a new one is set, without waiting for the page to
       // settle (an Under Attack Mode page often keeps its own scripts and checks running long after the cookie is handed out).
       if (clearance && clearance !== before) {
-        return { cookie: mine.map((c) => `${c.name}=${c.value}`).join("; "), user_agent: agent, proxy: PROXY, passed: `cf_clearance in ${ms} ms` };
+        const htmlA = wantHtml ? (await sleep(5000), await tab.content().catch(() => "")) : undefined;
+        return { cookie: mine.map((c) => `${c.name}=${c.value}`).join("; "), user_agent: agent, proxy: currentProxy, passed: `cf_clearance in ${ms} ms`, ...(htmlA !== undefined ? { html: htmlA } : {}) };
       }
 
       if (!isChallenge && currentUrl && currentUrl !== "about:blank") {
+        const htmlB = wantHtml ? (await sleep(5000), await tab.content().catch(() => "")) : undefined;
         return {
           cookie: mine.map((c) => `${c.name}=${c.value}`).join("; "),
           user_agent: agent,
-          proxy: PROXY,
+          proxy: currentProxy,
           passed: `no challenge in ${ms} ms`,
+          ...(htmlB !== undefined ? { html: htmlB } : {}),
         };
       }
 
@@ -326,9 +332,9 @@ function giveSlot() {
   else slots++;
 }
 
-function solve(origin, fresh) {
+function solve(origin, fresh, wantHtml = false, fullUrl) {
   const old = kept.get(origin);
-  if (!fresh && old && Date.now() - old.at < KEEP_MS) return Promise.resolve(old.answer);
+  if (!fresh && !wantHtml && old && Date.now() - old.at < KEEP_MS) return Promise.resolve(old.answer);
   if (running.has(origin)) return running.get(origin);
   const bad = failed.get(origin);
   if (!fresh && bad && Date.now() - bad.at < COOLDOWN_MS) {
@@ -337,10 +343,11 @@ function solve(origin, fresh) {
   }
 
   const job = takeSlot()
-    .then(() => pass(origin))
+    .then(() => pass(fullUrl || origin, wantHtml))
     .finally(giveSlot)
     .then((answer) => {
-      kept.set(origin, { at: Date.now(), answer });
+      const stored = { ...answer }; delete stored.html;
+      kept.set(origin, { at: Date.now(), answer: stored });
       failed.delete(origin);
       strikes.delete(origin);
       return answer;
@@ -416,8 +423,18 @@ const server = http.createServer(async (req, res) => {
     return send(400, { error: "url= is needed" });
   }
 
+  // a request may name the proxy the browser goes through (the Mac of this setup); a change restarts it, because the
+  // proxy is a launch argument and the clearance is tied to the address it came from
+  const proxyParam = url.searchParams.get("proxy");
+  if (proxyParam !== null && proxyParam !== currentProxy) {
+    currentProxy = proxyParam || null;
+    browserPromise = null;
+    await browser().catch(() => {});
+  }
+
   try {
-    const { passed, ...answer } = await solve(origin, url.searchParams.get("fresh") === "1");
+    const wantHtml = url.searchParams.get("html") === "1";
+    const { passed, ...answer } = await solve(origin, url.searchParams.get("fresh") === "1", wantHtml, target);
     console.log(`${origin}: ${passed}`);
     send(200, answer);
   } catch (error) {
